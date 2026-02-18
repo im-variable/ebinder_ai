@@ -1,0 +1,23 @@
+# API
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+python-multipart>=0.0.6
+
+# PDF & OCR
+pymupdf>=1.24.0
+pytesseract>=0.3.10
+pdf2image>=1.17.0
+Pillow>=10.2.0
+
+# PHI detection
+presidio-analyzer>=2.2.0
+presidio-anonymizer>=2.2.0
+
+# Storage
+aiosqlite>=0.19.0
+python-dateutil>=2.8.2
+
+# UI
+streamlit>=1.30.0
+requests>=2.31.0
+httpx>=0.26.0
