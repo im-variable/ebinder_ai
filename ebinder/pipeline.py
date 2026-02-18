@@ -31,6 +31,18 @@ def run_ingest_pipeline(file_content: bytes, filename: str) -> str:
     return doc_id
 
 
+def run_ingest_batch(pending_files: list[tuple[bytes, str]]) -> list[str]:
+    """Process a batch of (content, filename) tuples. Returns list of doc_ids."""
+    doc_ids = []
+    for content, filename in pending_files:
+        try:
+            doc_id = run_ingest_pipeline(content, filename)
+            doc_ids.append(doc_id)
+        except Exception:
+            pass  # Skip failed, continue
+    return doc_ids
+
+
 def run_redact_pipeline(doc_id: str) -> Path | None:
     """Generate redacted PDF for a document. Returns path to redacted file."""
     from .services.redaction import redact_pdf

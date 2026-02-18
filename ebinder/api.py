@@ -1,22 +1,32 @@
 """FastAPI application."""
 
+import json
+import shutil
 import uuid
 from pathlib import Path
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 
+from .config import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, PENDING_INGEST_DIR
 from .models import RedactRequest
 from .pipeline import run_ingest_pipeline, run_redact_pipeline
 from .storage import (
+    create_ingest_job,
     create_redaction_job,
     get_document,
+    get_ingest_job,
     get_redaction_job,
     get_tmf_tree,
     init_db,
     list_documents,
+    list_ingest_jobs,
     list_redaction_jobs,
+    update_ingest_job_completed,
+    update_ingest_job_failed,
+    update_ingest_job_processing,
+    update_ingest_job_progress,
     update_redaction_job_completed,
     update_redaction_job_failed,
     update_redaction_job_processing,
@@ -30,23 +40,138 @@ def startup():
     init_db()
 
 
+async def _run_ingest_and_webhook(
+    job_id: str,
+    base_url: str,
+    webhook_url: str | None,
+):
+    """Background: process pending files, update job, call webhook."""
+    update_ingest_job_processing(job_id)
+    job_dir = PENDING_INGEST_DIR / job_id
+    doc_ids = []
+    failed = 0
+    try:
+        if not job_dir.exists():
+            raise ValueError("Pending files not found")
+        files = sorted(job_dir.iterdir())
+        total = len(files)
+        for i, path in enumerate(files):
+            try:
+                content = path.read_bytes()
+                filename = path.name
+                if filename.count("_", 1) >= 1:
+                    filename = filename.split("_", 1)[1]
+                doc_id = run_ingest_pipeline(content, filename)
+                doc_ids.append(doc_id)
+            except Exception:
+                failed += 1
+            path.unlink(missing_ok=True)
+            if (i + 1) % 10 == 0:
+                update_ingest_job_progress(job_id, len(doc_ids), failed, doc_ids)
+        update_ingest_job_completed(job_id, len(doc_ids), failed, doc_ids)
+        payload = {
+            "job_id": job_id,
+            "status": "completed",
+            "ingested": len(doc_ids),
+            "failed": failed,
+            "document_ids": doc_ids,
+        }
+    except Exception as e:
+        update_ingest_job_failed(job_id, str(e))
+        payload = {"job_id": job_id, "status": "failed", "error": str(e)}
+    finally:
+        if job_dir.exists():
+            shutil.rmtree(job_dir, ignore_errors=True)
+    if webhook_url:
+        try:
+            async with httpx.AsyncClient() as client:
+                await client.post(webhook_url, json=payload, timeout=30.0)
+        except Exception:
+            pass
+
+
 @app.post("/ingest")
-async def ingest(files: list[UploadFile] = File(...)):
-    """Upload batch of PDFs and run ingest pipeline."""
-    ids = []
-    for f in files:
-        if not f.filename or not f.filename.lower().endswith(".pdf"):
-            continue
-        content = await f.read()
-        doc_id = run_ingest_pipeline(content, f.filename)
-        ids.append(doc_id)
-    return {"ingested": len(ids), "document_ids": ids}
+async def ingest(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    files: list[UploadFile] = File(...),
+    webhook_url: str | None = Form(None),
+):
+    """
+    Upload batch of PDFs. Runs in background for 10+ files.
+    Returns job_id for batches; for small batches returns document_ids directly.
+    """
+    pdfs = [(await f.read(), f.filename or "document.pdf") for f in files if f.filename and f.filename.lower().endswith(".pdf")]
+    if not pdfs:
+        return {"ingested": 0, "document_ids": []}
+
+    # Small batch: process inline
+    if len(pdfs) < 10:
+        ids = []
+        for content, filename in pdfs:
+            try:
+                doc_id = run_ingest_pipeline(content, filename)
+                ids.append(doc_id)
+            except Exception:
+                pass
+        return {"ingested": len(ids), "document_ids": ids}
+
+    # Large batch: background job
+    job_id = str(uuid.uuid4())
+    job_dir = PENDING_INGEST_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    for i, (content, filename) in enumerate(pdfs):
+        safe_name = filename.replace("/", "_").replace("\\", "_")
+        (job_dir / f"{i:05d}_{safe_name}").write_bytes(content)
+    create_ingest_job(job_id, len(pdfs), webhook_url)
+    base_url = str(request.base_url).rstrip("/")
+    background_tasks.add_task(_run_ingest_and_webhook, job_id, base_url, webhook_url)
+    return {"job_id": job_id, "status": "pending", "total": len(pdfs)}
+
+
+@app.get("/ingest/jobs")
+async def ingest_jobs_list(
+    limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    offset: int = Query(0, ge=0),
+):
+    """List ingest jobs with pagination."""
+    jobs, total = list_ingest_jobs(limit=limit, offset=offset)
+    return {"items": jobs, "total": total, "limit": limit, "offset": offset}
+
+
+@app.get("/ingest/jobs/{job_id}")
+async def ingest_job_status(job_id: str):
+    """Get ingest job status."""
+    job = get_ingest_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    doc_ids = []
+    if job.get("document_ids"):
+        try:
+            doc_ids = json.loads(job["document_ids"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "total": job["total"],
+        "processed": job.get("processed", 0),
+        "failed": job.get("failed", 0),
+        "document_ids": doc_ids,
+        "created_at": job["created_at"],
+        "completed_at": job.get("completed_at"),
+        "error": job.get("error"),
+    }
 
 
 @app.get("/documents")
-async def documents_list():
-    """List all documents."""
-    return list_documents()
+async def documents_list(
+    limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    offset: int = Query(0, ge=0),
+):
+    """List documents with pagination."""
+    items, total = list_documents(limit=limit, offset=offset)
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
 @app.get("/documents/{doc_id}")
@@ -117,9 +242,13 @@ async def redact_document(
 
 
 @app.get("/redaction/jobs")
-async def redaction_jobs_list():
-    """List all redaction jobs."""
-    return list_redaction_jobs()
+async def redaction_jobs_list(
+    limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    offset: int = Query(0, ge=0),
+):
+    """List redaction jobs with pagination."""
+    items, total = list_redaction_jobs(limit=limit, offset=offset)
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
 @app.get("/redaction/jobs/{job_id}")

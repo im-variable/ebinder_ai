@@ -9,10 +9,15 @@ DATA_DIR = BASE_DIR / "data"
 STORAGE_DIR = DATA_DIR / "documents"
 TMF_BASE = DATA_DIR / "tmf"
 REDACTED_DIR = DATA_DIR / "redacted"
+PENDING_INGEST_DIR = DATA_DIR / "pending_ingest"
 DB_PATH = DATA_DIR / "ebinder.db"
 
+# Pagination defaults
+DEFAULT_PAGE_SIZE = 50
+MAX_PAGE_SIZE = 200
+
 # Ensure directories exist
-for d in (DATA_DIR, STORAGE_DIR, TMF_BASE, REDACTED_DIR):
+for d in (DATA_DIR, STORAGE_DIR, TMF_BASE, REDACTED_DIR, PENDING_INGEST_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 # Document types for classification

@@ -30,11 +30,19 @@ streamlit run app_ui.py --server.port 8501
 
 **3. Open** http://localhost:8501
 
+## Large batches (100+ documents)
+
+- **Ingest**: Batches of 10+ files run in the background. Returns `job_id`; poll `GET /ingest/jobs/{job_id}`.
+- **Documents & Redaction Jobs**: Paginated (`?limit=50&offset=0`). Default page size: 50.
+- **Streamlit**: Max upload 500MB. Upload page shows first 20 files; Documents/Jobs pages are paginated.
+
 ## API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/ingest` | Upload batch of PDFs |
+| POST | `/ingest` | Upload batch (10+ → background job, returns `job_id`) |
+| GET | `/ingest/jobs` | List ingest jobs (paginated) |
+| GET | `/ingest/jobs/{id}` | Get ingest job status |
 | GET | `/documents` | List all documents |
 | GET | `/documents/{id}` | Get document detail |
 | POST | `/documents/{id}/redact` | Queue redaction (background), returns `job_id` |

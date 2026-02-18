@@ -55,3 +55,7 @@ class DocumentResponse(BaseModel):
 
 class RedactRequest(BaseModel):
     webhook_url: Optional[str] = None
+
+
+class IngestRequest(BaseModel):
+    webhook_url: Optional[str] = None
